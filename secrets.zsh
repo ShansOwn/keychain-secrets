@@ -1,9 +1,10 @@
 #!/usr/bin/env zsh
+# shellcheck shell=bash   # ShellCheck has no zsh mode; this file sticks to syntax both shells accept where practical
 # On-demand secrets for zsh, stored in a dedicated macOS keychain.
 # One command: secrets <init|set|ls|rm|attach|detach|run|lock|help>
 # Override either one in ~/.zshrc, before sourcing this file.
-: ${SECRETS_KEYCHAIN:=$HOME/Library/Keychains/secrets.keychain-db}
-: ${SECRETS_DIR:=$HOME/.config/keychain-secrets}   # holds variable NAMES only, no values
+: "${SECRETS_KEYCHAIN:=$HOME/Library/Keychains/secrets.keychain-db}"
+: "${SECRETS_DIR:=$HOME/.config/keychain-secrets}"   # holds variable NAMES only, no values
 
 _secret-help() {
   cat <<'USAGE'
@@ -21,6 +22,23 @@ usage: secrets <command> [args]
 USAGE
 }
 
+# Ask the user for one value: _secret-prompt [-s] <variable> <prompt>
+# -s hides what is typed. Returns non-zero at end of input.
+# This is the only place where zsh and bash differ for reading input.
+_secret-prompt() {
+  local -a _flags=()
+  local _silent="" _rc
+  if [[ $1 == -s ]]; then _silent=1; _flags+=(-s); shift; fi
+  if [[ -n ${ZSH_VERSION-} ]]; then
+    read -r "${_flags[@]}" "$1?$2"
+  else
+    read -r "${_flags[@]}" -p "$2" "$1"
+  fi
+  _rc=$?
+  if [[ -n $_silent && -t 0 ]]; then echo >&2; fi
+  return $_rc
+}
+
 _secret-need-keychain() {
   [[ -f $SECRETS_KEYCHAIN ]] && return 0
   echo "keychain not found: $SECRETS_KEYCHAIN" >&2
@@ -30,23 +48,24 @@ _secret-need-keychain() {
 
 # create the keychain; asks for its location and the auto-lock time
 _secret-init() {
-  local target minutes secs msg name olddir
-  read -r "target?Keychain path or name [$SECRETS_KEYCHAIN]: " || return 1
+  local target minutes secs msg name olddir re_int='^[0-9]+$'
+  _secret-prompt target "Keychain path or name [$SECRETS_KEYCHAIN]: " || return 1
   target=${target:-$SECRETS_KEYCHAIN}
+  # shellcheck disable=SC2088  # matching a literal "~/" on purpose
   [[ $target == "~/"* ]] && target="$HOME/${target#\~/}"
   [[ $target == */* ]] || target="$HOME/Library/Keychains/$target"
-  [[ $target == /* ]] || { echo "use an absolute path or a plain name" >&2; return 1 }
+  [[ $target == /* ]] || { echo "use an absolute path or a plain name" >&2; return 1; }
   [[ $target == *.keychain-db ]] || target="${target%.keychain}.keychain-db"
   if [[ -f $target ]]; then
     echo "keychain already exists: $target (nothing changed)"
     return 0
   fi
-  read -r "minutes?Auto-lock after how many minutes? (0 = only on sleep) [15]: " || return 1
+  _secret-prompt minutes "Auto-lock after how many minutes? (0 = only on sleep) [15]: " || return 1
   minutes=${minutes:-15}
-  [[ $minutes =~ '^[0-9]+$' ]] || { echo "not a number: $minutes" >&2; return 1 }
+  [[ $minutes =~ $re_int ]] || { echo "not a number: $minutes" >&2; return 1; }
   secs=$(( minutes * 60 ))
 
-  mkdir -p "${target:h}" || return
+  mkdir -p "${target%/*}" || return
   security create-keychain "$target" || return   # asks for a new password
   if (( secs )); then
     security set-keychain-settings -l -u -t $secs "$target" || return
@@ -59,7 +78,8 @@ _secret-init() {
 
   # a non-default location: use it now, and say how to keep it
   if [[ $target != "$SECRETS_KEYCHAIN" ]]; then
-    name=${${target:t}%.keychain-db}
+    name=${target##*/}
+    name=${name%.keychain-db}
     olddir=$SECRETS_DIR
     SECRETS_KEYCHAIN=$target
     [[ $SECRETS_DIR == "$HOME/.config/keychain-secrets" ]] && SECRETS_DIR="$HOME/.config/keychain-secrets-$name"
@@ -72,28 +92,29 @@ _secret-init() {
 # internal: ask for one value and store it
 _secret-set-one() {
   local profile=$1 var=$2 value hex
-  [[ $profile =~ '^[A-Za-z0-9_-]+$' ]] || { echo "bad profile name: $profile" >&2; return 1 }
-  [[ $var =~ '^[A-Za-z_][A-Za-z0-9_]*$' ]] || { echo "bad variable name: $var" >&2; return 1 }
-  read -rs "value?Value for $var: "; echo
-  [[ -n $value ]] || { echo "empty value, nothing saved" >&2; return 1 }
+  local re_profile='^[A-Za-z0-9_-]+$' re_var='^[A-Za-z_][A-Za-z0-9_]*$'
+  [[ $profile =~ $re_profile ]] || { echo "bad profile name: $profile" >&2; return 1; }
+  [[ $var =~ $re_var ]] || { echo "bad variable name: $var" >&2; return 1; }
+  _secret-prompt -s value "Value for $var: "
+  [[ -n $value ]] || { echo "empty value, nothing saved" >&2; return 1; }
   hex=$(printf '%s' "$value" | xxd -p | tr -d '\n')
   # sent over stdin so the value never shows up in `ps`
   print -r -- "add-generic-password -U -s env/$profile -a $var -X $hex \"$SECRETS_KEYCHAIN\"" | security -i
   [[ $(security find-generic-password -s "env/$profile" -a "$var" -w "$SECRETS_KEYCHAIN") == "$value" ]] ||
-    { echo "save failed" >&2; return 1 }
+    { echo "save failed" >&2; return 1; }
   mkdir -p "$SECRETS_DIR"
   grep -qx -- "$var" "$SECRETS_DIR/$profile" 2>/dev/null || echo "$var" >> "$SECRETS_DIR/$profile"
 }
 
 _secret-set() {
   local profile=$1 name
-  [[ -n $profile ]] || { echo "usage: secrets set <profile> [VAR...]" >&2; return 1 }
+  [[ -n $profile ]] || { echo "usage: secrets set <profile> [VAR...]" >&2; return 1; }
   _secret-need-keychain || return
   shift
   if (( $# )); then
     for name; do _secret-set-one "$profile" "$name" || return; done
   else
-    while read -r "name?Variable name (empty to finish): " && [[ -n $name ]]; do
+    while _secret-prompt name "Variable name (empty to finish): " && [[ -n $name ]]; do
       _secret-set-one "$profile" "$name" || return
     done
   fi
@@ -102,7 +123,7 @@ _secret-set() {
 _secret-ls() {
   [[ -d $SECRETS_DIR ]] || return 0
   if [[ -n $1 ]]; then
-    [[ -f $SECRETS_DIR/$1 ]] || { echo "unknown profile: $1" >&2; return 1 }
+    [[ -f $SECRETS_DIR/$1 ]] || { echo "unknown profile: $1" >&2; return 1; }
     cat "$SECRETS_DIR/$1"
   else
     ls "$SECRETS_DIR"
@@ -111,7 +132,7 @@ _secret-ls() {
 
 _secret-rm() {
   local profile=$1 var=$2 rest
-  [[ -n $profile && -n $var ]] || { echo "usage: secrets rm <profile> <VAR>" >&2; return 1 }
+  [[ -n $profile && -n $var ]] || { echo "usage: secrets rm <profile> <VAR>" >&2; return 1; }
   _secret-need-keychain || return
   security delete-generic-password -s "env/$profile" -a "$var" "$SECRETS_KEYCHAIN" >/dev/null || return
   rest=$(grep -vx -- "$var" "$SECRETS_DIR/$profile")
@@ -125,23 +146,27 @@ _secret-rm() {
 _secret-attach() {
   local profile=$1 var value
   _secret-need-keychain || return
-  [[ -n $profile && -f $SECRETS_DIR/$profile ]] || { echo "unknown profile: $profile" >&2; return 1 }
-  for var in ${(f)"$(<$SECRETS_DIR/$profile)"}; do
+  [[ -n $profile && -f $SECRETS_DIR/$profile ]] || { echo "unknown profile: $profile" >&2; return 1; }
+  while IFS= read -r var <&3; do
+    [[ -n $var ]] || continue
     value=$(security find-generic-password -s "env/$profile" -a "$var" -w "$SECRETS_KEYCHAIN") || return
     export "$var=$value"
     echo "+$var"
-  done
+  done 3< "$SECRETS_DIR/$profile"
 }
 
 _secret-detach() {
   local profile=$1 var
-  [[ -n $profile && -f $SECRETS_DIR/$profile ]] || { echo "unknown profile: $profile" >&2; return 1 }
-  for var in ${(f)"$(<$SECRETS_DIR/$profile)"}; do unset "$var"; done
+  [[ -n $profile && -f $SECRETS_DIR/$profile ]] || { echo "unknown profile: $profile" >&2; return 1; }
+  while IFS= read -r var; do
+    [[ -n $var ]] || continue
+    unset "$var"
+  done < "$SECRETS_DIR/$profile"
 }
 
 # runs in a subshell, so the parent shell stays clean
 _secret-run() (
-  [[ $# -ge 2 ]] || { echo "usage: secrets run <profile> <command...>" >&2; return 1 }
+  [[ $# -ge 2 ]] || { echo "usage: secrets run <profile> <command...>" >&2; return 1; }
   _secret-attach "$1" >/dev/null && shift && "$@"
 )
 
@@ -149,7 +174,7 @@ _secret-lock() {
   local answer
   _secret-need-keychain || return
   if [[ $SECRETS_KEYCHAIN == */login.keychain* ]]; then
-    read -r "answer?That is your login keychain. Lock it anyway? [y/N] "
+    _secret-prompt answer "That is your login keychain. Lock it anyway? [y/N] "
     [[ $answer == [yY]* ]] || return 1
   fi
   security lock-keychain "$SECRETS_KEYCHAIN"
@@ -173,4 +198,4 @@ secrets() {
 }
 
 # shortcut: `secret` works the same as `secrets`
-secret() { secrets "$@" }
+secret() { secrets "$@"; }
