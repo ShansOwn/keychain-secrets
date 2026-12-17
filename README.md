@@ -41,21 +41,25 @@ git clone https://github.com/OWNER/keychain-secrets.git ~/.local/share/keychain-
 
 Or download `secrets.zsh` and put it anywhere you like.
 
-**2. Create the keychain (once).**
-
-```bash
-keychain="$HOME/Library/Keychains/secrets.keychain-db"
-security create-keychain "$keychain"                      # choose a strong, unique password
-security set-keychain-settings -l -u -t 900 "$keychain"   # lock on sleep and after 15 minutes
-```
-
-**3. Load the script in every shell.**
+**2. Load the script in every shell.**
 
 ```bash
 echo 'source ~/.local/share/keychain-secrets/secrets.zsh' >> ~/.zshrc
 ```
 
 Adjust the path if you put the file elsewhere, then open a new terminal.
+
+**3. Create the keychain (once).**
+
+```bash
+secrets init
+```
+
+It asks three things, and Enter accepts the default for the first two:
+
+1. **Keychain path or name.** The default is `~/Library/Keychains/secrets.keychain-db`. A plain name such as `work` becomes `~/Library/Keychains/work.keychain-db`.
+2. **Auto-lock time in minutes.** The default is 15. Enter `0` to lock only on sleep.
+3. **A password for the new keychain.** Choose a strong, unique one.
 
 **4. Check that it works.**
 
@@ -70,6 +74,7 @@ secrets rm test DEMO_TOKEN
 
 | Command | What it does |
 |---|---|
+| `secrets init` | Creates the keychain (once). Asks for its location and auto-lock time |
 | `secrets set <profile>` | Asks for variable names and values until you enter an empty name |
 | `secrets set <profile> VAR1 VAR2` | Asks for the value of each listed variable |
 | `secrets ls` | Lists profiles |
@@ -90,6 +95,21 @@ Setting a variable that already exists updates it.
 ### Prefer `run` over `attach`
 
 `secrets run` loads the secrets in a subshell for a single command, so your shell stays clean. Use `attach` only for longer sessions. Everything you start from that shell inherits the variables, including build scripts and coding agents.
+
+## Using a different keychain
+
+By default, secrets go in their own keychain, `~/Library/Keychains/secrets.keychain-db`, and the list of variable names is kept in `~/.config/keychain-secrets/`. You can change both by setting these variables in `~/.zshrc` **before** the `source` line:
+
+```bash
+SECRETS_KEYCHAIN="$HOME/Library/Keychains/work.keychain-db"
+SECRETS_DIR="$HOME/.config/keychain-secrets-work"
+source ~/.local/share/keychain-secrets/secrets.zsh
+```
+
+Run `secrets init` to create a keychain that doesn't exist yet. If you enter a location other than the current one, `init` uses it right away in that shell and prints the lines to add to `~/.zshrc` so new shells use it too. It also picks a separate `SECRETS_DIR` for it.
+
+- Set **both** variables together. The name list belongs to one keychain, so two keychains must not share a folder.
+- To use your login keychain, set `SECRETS_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"`. This skips the extra password, but that keychain stays unlocked for your whole session, so you lose the auto-lock. `secrets lock` asks for confirmation before locking it.
 
 ## How it works
 
@@ -126,7 +146,7 @@ The file-based keychain is a legacy Apple implementation. It still works, but Ap
 
 ## Backup and restore
 
-Everything lives in two places: `~/Library/Keychains/secrets.keychain-db` and `~/.config/keychain-secrets/`. Back up both.
+Everything lives in two places: `~/Library/Keychains/secrets.keychain-db` and `~/.config/keychain-secrets/`. Back up both. If you changed `SECRETS_KEYCHAIN` or `SECRETS_DIR`, back up those paths instead.
 
 ```bash
 secrets lock
