@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # shellcheck shell=bash   # ShellCheck has no zsh mode; this file sticks to syntax both shells accept where practical
 # On-demand secrets for zsh, stored in a dedicated macOS keychain.
-# One command: secrets <init|set|ls|rm|attach|detach|run|lock|help>
+# One command: secrets <init|set|ls|rm|attach|detach|run|backup|lock|help>
 # Override either one in ~/.zshrc, before sourcing this file.
 : "${SECRETS_KEYCHAIN:=$HOME/Library/Keychains/secrets.keychain-db}"
 : "${SECRETS_DIR:=$HOME/.config/keychain-secrets}"   # holds variable NAMES only, no values
@@ -17,6 +17,7 @@ usage: secrets <command> [args]
   detach <profile>            remove a profile from the current shell
   run <profile> <command...>  run one command with the profile loaded
   rm <profile> <VAR>          delete one variable
+  backup [file]               save the keychain and variable names to a .tar.gz
   lock                        lock the keychain now
   help                        show this help
 USAGE
@@ -170,6 +171,72 @@ _secret-run() (
   _secret-attach "$1" >/dev/null && shift && "$@"
 )
 
+# Save the keychain file and the variable-name lists into one .tar.gz.
+# usage: _secret-backup [file-or-folder]   (default: ~/secrets-backup-DATE.tar.gz)
+_secret-backup() {
+  local out=$1 stamp dir stage answer profiles vars rc
+  _secret-need-keychain || return
+  if [[ $SECRETS_KEYCHAIN == */login.keychain* ]]; then
+    echo "backing up the login keychain is not supported: it holds all your passwords" >&2
+    return 1
+  fi
+
+  stamp="secrets-backup-$(date +%F).tar.gz"
+  if [[ -z $out ]]; then
+    out="$HOME/$stamp"
+  else
+    # shellcheck disable=SC2088  # matching a literal "~/" on purpose
+    [[ $out == "~/"* ]] && out="$HOME/${out#\~/}"
+    [[ $out == /* ]] || out="$PWD/$out"
+    if [[ -d $out ]]; then
+      out="${out%/}/$stamp"
+    elif [[ $out == */ ]]; then
+      echo "folder does not exist: $out" >&2
+      return 1
+    fi
+    case $out in
+      *.tar.gz|*.tgz) ;;
+      *) out="$out.tar.gz" ;;
+    esac
+  fi
+  dir=${out%/*}
+  [[ -n $dir ]] || dir=/
+  [[ -d $dir ]] || { echo "folder does not exist: $dir" >&2; return 1; }
+
+  if [[ -e $out ]]; then
+    _secret-prompt answer "$out already exists. Overwrite? [y/N] "
+    [[ $answer == [yY]* ]] || { echo "not overwritten" >&2; return 1; }
+  fi
+
+  # collect everything in a private temporary folder, then pack it
+  stage=$(mktemp -d) || return
+  chmod 700 "$stage"
+  mkdir "$stage/keychain" "$stage/index"
+  rc=0
+  cp -p "$SECRETS_KEYCHAIN" "$stage/keychain/" || rc=1
+  if [[ -d $SECRETS_DIR ]]; then
+    find "$SECRETS_DIR" -maxdepth 1 -type f -exec cp -p {} "$stage/index/" \; || rc=1
+  fi
+  printf '%s\n' \
+    "tool: keychain-secrets" \
+    "created: $(date '+%F %T')" \
+    "keychain: ${SECRETS_KEYCHAIN##*/}" \
+    "original_keychain_path: $SECRETS_KEYCHAIN" \
+    "original_index_dir: $SECRETS_DIR" > "$stage/manifest.txt"
+  if (( rc == 0 )); then
+    ( umask 077; COPYFILE_DISABLE=1 tar -czf "$out" -C "$stage" . ) || rc=1
+  fi
+  command rm -rf "$stage"
+  (( rc == 0 )) || { echo "backup failed" >&2; return 1; }
+
+  chmod 600 "$out"
+  tar -tzf "$out" >/dev/null || { echo "backup check failed: $out" >&2; return 1; }
+  profiles=$(find "$SECRETS_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+  vars=$(find "$SECRETS_DIR" -maxdepth 1 -type f -exec cat {} + 2>/dev/null | grep -c .)
+  echo "backup written: $out ($(du -h "$out" | cut -f1); $profiles profile(s), $vars variable name(s))"
+  echo "It holds your encrypted keychain. You need the keychain password to use it."
+}
+
 _secret-lock() {
   local answer
   _secret-need-keychain || return
@@ -188,6 +255,7 @@ secrets() {
     set|add)       _secret-set "$@" ;;
     ls|list)       _secret-ls "$@" ;;
     rm|remove)     _secret-rm "$@" ;;
+    backup)        _secret-backup "$@" ;;
     attach)        _secret-attach "$@" ;;
     detach)        _secret-detach "$@" ;;
     run)           _secret-run "$@" ;;

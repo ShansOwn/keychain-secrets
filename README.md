@@ -83,6 +83,7 @@ secrets rm test DEMO_TOKEN
 | `secrets attach <profile>` | Loads the profile into the current shell and prints `+VAR` for each variable |
 | `secrets detach <profile>` | Unsets the profile's variables in the current shell |
 | `secrets rm <profile> <VAR>` | Deletes one variable |
+| `secrets backup [file]` | Saves the keychain and variable names into a `.tar.gz` (default: `~/secrets-backup-YYYY-MM-DD.tar.gz`) |
 | `secrets lock` | Locks the keychain now |
 | `secrets help` | Shows the command list |
 
@@ -146,22 +147,30 @@ The file-based keychain is a legacy Apple implementation. It still works, but Ap
 
 ## Backup and restore
 
-Everything lives in two places: `~/Library/Keychains/secrets.keychain-db` and `~/.config/keychain-secrets/`. Back up both. If you changed `SECRETS_KEYCHAIN` or `SECRETS_DIR`, back up those paths instead.
-
 ```bash
-secrets lock
-tar -czf "$HOME/secrets-backup-$(date +%F).tar.gz" -C "$HOME" \
-  Library/Keychains/secrets.keychain-db .config/keychain-secrets
-chmod 600 "$HOME"/secrets-backup-*.tar.gz
+secrets backup                            # ~/secrets-backup-YYYY-MM-DD.tar.gz
+secrets backup ~/Documents/work.tar.gz    # your own name
+secrets backup ~/Documents                # an existing folder: default name, inside it
 ```
+
+A relative name is relative to your current folder, and `.tar.gz` is added if you leave it off. The backup always follows `SECRETS_KEYCHAIN` and `SECRETS_DIR`, so it covers whatever keychain you currently use. The archive is readable only by you. It contains a copy of the keychain file, the lists of variable names, and a small `manifest.txt` with the original locations. Making a backup works whether the keychain is locked or not, and never asks for its password. It asks before overwriting an existing file, and it refuses to back up your login keychain, which holds all your passwords.
 
 Restore (this overwrites an existing secrets keychain):
 
 ```bash
-tar -xzf ~/secrets-backup-YYYY-MM-DD.tar.gz -C "$HOME"
+tmp=$(mktemp -d)
+tar -xzf ~/secrets-backup-YYYY-MM-DD.tar.gz -C "$tmp"
+mkdir -p "$(dirname "$SECRETS_KEYCHAIN")" "$SECRETS_DIR"
+cp -p "$tmp"/keychain/* "$SECRETS_KEYCHAIN"
+cp -p "$tmp"/index/* "$SECRETS_DIR"/
+rm -rf "$tmp"
 ```
 
-You need the keychain password that was in effect when you made the backup. Try the restore on a copy before you rely on a backup. Custom file-based keychains like this one are not affected by the macOS 26.4 change that stops copied *login* keychains from unlocking, but check on your own Mac.
+Run this in a shell where `secrets.zsh` is loaded, so `SECRETS_KEYCHAIN` and `SECRETS_DIR` hold the locations you use (the defaults, or the values you set in `~/.zshrc`). To restore somewhere else, set those two variables first. `manifest.txt` in the archive lists the locations the backup was made from.
+
+- You need the keychain password that was in effect when you made the backup. If you forget it, assume the secrets are unrecoverable.
+- The secrets stay encrypted inside the archive, but the variable names are readable. Anyone with a copy can try guessing the password offline, so use a long, unique one and keep backups somewhere you trust.
+- Try a restore on a spare folder before you rely on a backup. Custom file-based keychains like this one are not affected by the macOS 26.4 change that stops copied *login* keychains from unlocking, but check on your own Mac.
 
 ## Uninstall
 
