@@ -84,6 +84,7 @@ secrets rm test DEMO_TOKEN
 | `secrets detach <profile>` | Unsets the profile's variables in the current shell |
 | `secrets rm <profile> <VAR>` | Deletes one variable |
 | `secrets backup [file]` | Saves the keychain and variable names into a `.tar.gz` (default: `~/secrets-backup-YYYY-MM-DD.tar.gz`) |
+| `secrets restore <file>` | Puts a backup made by `secrets backup` back |
 | `secrets lock` | Locks the keychain now |
 | `secrets help` | Shows the command list |
 
@@ -155,18 +156,20 @@ secrets backup ~/Documents                # an existing folder: default name, in
 
 A relative name is relative to your current folder, and `.tar.gz` is added if you leave it off. The backup always follows `SECRETS_KEYCHAIN` and `SECRETS_DIR`, so it covers whatever keychain you currently use. The archive is readable only by you. It contains a copy of the keychain file, the lists of variable names, and a small `manifest.txt` with the original locations. Making a backup works whether the keychain is locked or not, and never asks for its password. It asks before overwriting an existing file, and it refuses to back up your login keychain, which holds all your passwords.
 
-Restore (this overwrites an existing secrets keychain):
+Restore:
 
 ```bash
-tmp=$(mktemp -d)
-tar -xzf ~/secrets-backup-YYYY-MM-DD.tar.gz -C "$tmp"
-mkdir -p "$(dirname "$SECRETS_KEYCHAIN")" "$SECRETS_DIR"
-cp -p "$tmp"/keychain/* "$SECRETS_KEYCHAIN"
-cp -p "$tmp"/index/* "$SECRETS_DIR"/
-rm -rf "$tmp"
+secrets restore ~/secrets-backup-YYYY-MM-DD.tar.gz
 ```
 
-Run this in a shell where `secrets.zsh` is loaded, so `SECRETS_KEYCHAIN` and `SECRETS_DIR` hold the locations you use (the defaults, or the values you set in `~/.zshrc`). To restore somewhere else, set those two variables first. `manifest.txt` in the archive lists the locations the backup was made from.
+It restores into whatever `SECRETS_KEYCHAIN` and `SECRETS_DIR` currently point to: the defaults, or the values you set in `~/.zshrc`. To restore somewhere else, set those two variables first. The command:
+
+1. Checks the archive and refuses anything unusual: not a `keychain-secrets` backup, file names that point outside the backup, links, or invalid variable names.
+2. Shows when the backup was made, what it contains, and where it will go.
+3. If a keychain is already there, asks before replacing it, then saves the current one to `~/secrets-before-restore-<date-time>.tar.gz` first and locks it.
+4. Replaces the keychain and the variable lists.
+
+It will not restore into your login keychain. The archive is a plain `.tar.gz` with `keychain/`, `index/` and `manifest.txt` in it, so you can also unpack it by hand.
 
 - You need the keychain password that was in effect when you made the backup. If you forget it, assume the secrets are unrecoverable.
 - The secrets stay encrypted inside the archive, but the variable names are readable. Anyone with a copy can try guessing the password offline, so use a long, unique one and keep backups somewhere you trust.

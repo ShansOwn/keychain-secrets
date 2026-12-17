@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # shellcheck shell=bash   # ShellCheck has no zsh mode; this file sticks to syntax both shells accept where practical
 # On-demand secrets for zsh, stored in a dedicated macOS keychain.
-# One command: secrets <init|set|ls|rm|attach|detach|run|backup|lock|help>
+# One command: secrets <init|set|ls|rm|attach|detach|run|backup|restore|lock|help>
 # Override either one in ~/.zshrc, before sourcing this file.
 : "${SECRETS_KEYCHAIN:=$HOME/Library/Keychains/secrets.keychain-db}"
 : "${SECRETS_DIR:=$HOME/.config/keychain-secrets}"   # holds variable NAMES only, no values
@@ -18,6 +18,7 @@ usage: secrets <command> [args]
   run <profile> <command...>  run one command with the profile loaded
   rm <profile> <VAR>          delete one variable
   backup [file]               save the keychain and variable names to a .tar.gz
+  restore <file>              put a backup made by "secrets backup" back
   lock                        lock the keychain now
   help                        show this help
 USAGE
@@ -171,6 +172,15 @@ _secret-run() (
   _secret-attach "$1" >/dev/null && shift && "$@"
 )
 
+# Print the absolute form of a path: expands a leading ~/ and adds $PWD to relative names.
+_secret-abs-path() {
+  local p=$1
+  # shellcheck disable=SC2088  # matching a literal "~/" on purpose
+  [[ $p == "~/"* ]] && p="$HOME/${p#\~/}"
+  [[ $p == /* ]] || p="$PWD/$p"
+  printf '%s\n' "$p"
+}
+
 # Save the keychain file and the variable-name lists into one .tar.gz.
 # usage: _secret-backup [file-or-folder]   (default: ~/secrets-backup-DATE.tar.gz)
 _secret-backup() {
@@ -185,9 +195,7 @@ _secret-backup() {
   if [[ -z $out ]]; then
     out="$HOME/$stamp"
   else
-    # shellcheck disable=SC2088  # matching a literal "~/" on purpose
-    [[ $out == "~/"* ]] && out="$HOME/${out#\~/}"
-    [[ $out == /* ]] || out="$PWD/$out"
+    out=$(_secret-abs-path "$out")
     if [[ -d $out ]]; then
       out="${out%/}/$stamp"
     elif [[ $out == */ ]]; then
@@ -237,6 +245,116 @@ _secret-backup() {
   echo "It holds your encrypted keychain. You need the keychain password to use it."
 }
 
+# Put a backup made by `secrets backup` back into SECRETS_KEYCHAIN and SECRETS_DIR.
+# usage: _secret-restore <backup-file>
+_secret-restore() {
+  local archive=$1 tmp rc
+  [[ -n $archive ]] || { echo "usage: secrets restore <backup-file>" >&2; return 1; }
+  if [[ $SECRETS_KEYCHAIN == */login.keychain* ]]; then
+    echo "restoring into the login keychain is not supported: it would replace all your passwords" >&2
+    return 1
+  fi
+  archive=$(_secret-abs-path "$archive")
+  [[ -f $archive ]] || { echo "backup file not found: $archive" >&2; return 1; }
+  tar -tzf "$archive" >/dev/null 2>&1 || { echo "not a readable .tar.gz file: $archive" >&2; return 1; }
+  # refuse anything that could write or point outside the backup
+  if tar -tzf "$archive" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    echo "unsafe file names in the archive: $archive" >&2
+    return 1
+  fi
+  if tar -tvzf "$archive" | grep -q '^[^-d]'; then
+    echo "the archive contains links or special files: $archive" >&2
+    return 1
+  fi
+
+  tmp=$(mktemp -d) || return 1
+  chmod 700 "$tmp"
+  rc=1
+  if tar -xzf "$archive" -C "$tmp"; then
+    _secret-restore-from "$tmp"
+    rc=$?
+  else
+    echo "could not unpack: $archive" >&2
+  fi
+  command rm -rf "$tmp"
+  return $rc
+}
+
+# internal: check an unpacked backup in $1, then replace the current keychain and lists
+_secret-restore-from() {
+  local tmp=$1 kfile created profiles vars f line answer safety base n newdir olddir bad=0
+  local re_profile='^[A-Za-z0-9_-]+$' re_var='^[A-Za-z_][A-Za-z0-9_]*$'
+
+  grep -qx 'tool: keychain-secrets' "$tmp/manifest.txt" 2>/dev/null ||
+    { echo "this is not a keychain-secrets backup" >&2; return 1; }
+  kfile=$(find "$tmp/keychain" -maxdepth 1 -type f 2>/dev/null)
+  if [[ -z $kfile || $kfile == *$'\n'* ]]; then
+    echo "the backup must contain exactly one keychain file" >&2
+    return 1
+  fi
+  find "$tmp/index" -maxdepth 1 -type f > "$tmp/index.list" 2>/dev/null
+  while IFS= read -r f; do
+    [[ ${f##*/} =~ $re_profile ]] || bad=1
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ -z $line || $line =~ $re_var ]] || bad=1
+    done < "$f"
+  done < "$tmp/index.list"
+  if (( bad )); then
+    echo "the variable lists in the backup contain invalid names" >&2
+    return 1
+  fi
+
+  created=$(sed -n 's/^created: //p' "$tmp/manifest.txt")
+  profiles=$(wc -l < "$tmp/index.list" | tr -d ' ')
+  vars=$(find "$tmp/index" -maxdepth 1 -type f -exec cat {} + 2>/dev/null | grep -c .)
+  echo "Backup from ${created:-an unknown date}: $profiles profile(s), $vars variable name(s)"
+  echo "It will be restored to:"
+  echo "  keychain: $SECRETS_KEYCHAIN"
+  echo "  names:    $SECRETS_DIR"
+
+  if [[ -e $SECRETS_KEYCHAIN || -d $SECRETS_DIR ]]; then
+    _secret-prompt answer "This replaces what is there now (the current keychain is saved first). Continue? [y/N] "
+    [[ $answer == [yY]* ]] || { echo "nothing restored" >&2; return 1; }
+  fi
+  if [[ -f $SECRETS_KEYCHAIN ]]; then
+    base="$HOME/secrets-before-restore-$(date +%F-%H%M%S)"
+    safety="$base.tar.gz"
+    n=1
+    while [[ -e $safety ]]; do n=$((n + 1)); safety="$base-$n.tar.gz"; done
+    _secret-backup "$safety" >/dev/null ||
+      { echo "could not save the current keychain, nothing restored" >&2; return 1; }
+    echo "current state saved to: $safety"
+    # drop any cached unlock of the old file before it is replaced
+    security lock-keychain "$SECRETS_KEYCHAIN" >/dev/null 2>&1 || true
+  fi
+
+  mkdir -p "${SECRETS_KEYCHAIN%/*}" || return 1
+  if ! { cp -p "$kfile" "$SECRETS_KEYCHAIN.restoring" && mv -f "$SECRETS_KEYCHAIN.restoring" "$SECRETS_KEYCHAIN"; }; then
+    command rm -f "$SECRETS_KEYCHAIN.restoring"
+    echo "restore failed (keychain)" >&2
+    return 1
+  fi
+  chmod 600 "$SECRETS_KEYCHAIN"
+
+  newdir="$SECRETS_DIR.restoring"
+  olddir="$SECRETS_DIR.replaced"
+  command rm -rf "$newdir" "$olddir"
+  mkdir -p "$newdir" || return 1
+  if ! find "$tmp/index" -maxdepth 1 -type f -exec cp -p {} "$newdir/" \;; then
+    command rm -rf "$newdir"
+    echo "restore failed (variable lists)" >&2
+    return 1
+  fi
+  if [[ -d $SECRETS_DIR ]]; then
+    mv "$SECRETS_DIR" "$olddir" || { command rm -rf "$newdir"; echo "restore failed (variable lists)" >&2; return 1; }
+  fi
+  mv "$newdir" "$SECRETS_DIR" || { echo "restore failed (variable lists)" >&2; return 1; }
+  command rm -rf "$olddir"
+
+  echo "restored: $profiles profile(s), $vars variable name(s)"
+  echo "Unlock with the keychain password the backup was made with. Check with: secrets ls"
+}
+
 _secret-lock() {
   local answer
   _secret-need-keychain || return
@@ -256,6 +374,7 @@ secrets() {
     ls|list)       _secret-ls "$@" ;;
     rm|remove)     _secret-rm "$@" ;;
     backup)        _secret-backup "$@" ;;
+    restore)       _secret-restore "$@" ;;
     attach)        _secret-attach "$@" ;;
     detach)        _secret-detach "$@" ;;
     run)           _secret-run "$@" ;;
